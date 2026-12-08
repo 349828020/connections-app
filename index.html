@@ -9,6 +9,7 @@
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
   <script src="https://cdn.jsdelivr.net/npm/lucide@0.577.0/dist/umd/lucide.min.js"></script>
   <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
   <style>
     * { box-sizing: border-box; }
     body { margin: 0; min-height: 100vh; padding: 28px 16px; background: radial-gradient(circle at 20% 15%, #eee9ff 0, transparent 38%), linear-gradient(145deg, #f8f7ff, #e9ecfa); color: #24243b; font-family: "DM Sans", sans-serif; }
@@ -70,6 +71,10 @@
     .status { min-height: 18px; margin: 13px 0 0; color: #5d529c; font-size: 12px; text-align: center; }
     .call-panel { margin-top: 18px; padding: 18px; border: 1px solid #e5e1f1; border-radius: 20px; background: #faf9ff; }
     .call-controls { flex-wrap: wrap; margin-top: 12px; }
+    .filter-controls { display:flex; align-items:center; flex-wrap:wrap; gap:10px; margin-top:12px; padding:12px; border:1px solid var(--line, #e7e3ef); border-radius:14px; }
+    .filter-controls label { font-weight:700; }
+    .filter-controls select { min-width:190px; padding:10px 12px; border:1px solid #d8d1e5; border-radius:10px; background:#fff; color:#302b40; font:inherit; }
+    .camera-off-message { font-size:18px; font-weight:700; }
     .control { padding: 10px 14px; border: 0; border-radius: 12px; background: #eeeaff; color: #6b56ca; font-size: 12px; font-weight: 700; }
     .control.on { background: #dcd3ff; }
     .control.end { background: #f26475; color: white; }
@@ -175,7 +180,21 @@
      <div id="video-grid" class="video-grid" aria-label="Video call participants"></div>
      <div id="call-members" class="canva-list"></div>
      <div class="call-controls">
-      <button id="mute-button" class="control canva-button" type="button" aria-pressed="false">Mute preference: off</button> <button id="speaker-button" class="control canva-button" type="button" aria-pressed="false">Speaker preference: off</button> <button id="end-button" class="control end canva-button" type="button">Leave call</button>
+      <button id="camera-button" class="control canva-button" type="button" aria-pressed="false">Turn camera off</button>
+      <button id="mute-button" class="control canva-button" type="button" aria-pressed="false">Mute microphone</button>
+      <button id="speaker-button" class="control canva-button" type="button" aria-pressed="false">Speaker: on</button>
+      <button id="end-button" class="control end canva-button" type="button">Leave call</button>
+     </div>
+     <div class="filter-controls">
+      <label for="face-filter">Funny face filter</label>
+      <select id="face-filter">
+       <option value="none">No filter</option>
+       <option value="dog">🐶 Puppy ears & nose</option>
+       <option value="alien">👽 Alien eyes</option>
+       <option value="frog">🐸 Frog eyes</option>
+       <option value="silly">🤪 Big mouth</option>
+      </select>
+      <span class="muted">Filters appear on your video for everyone in the call.</span>
      </div>
     </section>
    </section>
@@ -190,6 +209,9 @@
     // PeerJS supplies WebRTC signalling. Media itself travels peer-to-peer.
     let nickname = '', roomCode = '', peer = null, hostConnection = null;
     let isHost = false, inCall = false, localStream = null, muted = false;
+    let cameraStream = null, outputCanvas = null, outputContext = null, sourceVideo = null;
+    let faceMesh = null, faceLandmarks = null, faceMeshBusy = false, faceFilter = 'none';
+    let cameraOn = true, renderFrameId = null, lastFaceCheck = 0;
     let speakerEnabled = true, participants = new Map(), dataConnections = new Map();
     let mediaCalls = new Map(), friends = new Set(), messages = [];
     const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -231,6 +253,120 @@
         : '<div class="empty"><h3>Your circle starts here</h3><p>Add someone from this room.</p></div>';
       $('call-members').textContent = inCall ? `In the video call: ${people.map(p => p.name).join(', ')}` : 'Join the call to turn on your camera and microphone.';
       $('call-button').textContent = inCall ? 'View call' : 'Join call';
+    }
+
+    function drawTrackedFilter(ctx, landmarks, width, height) {
+      if (!landmarks || faceFilter === 'none') return;
+      const point = index => ({x:landmarks[index].x * width, y:landmarks[index].y * height});
+      const leftEye = point(33), rightEye = point(263), nose = point(1);
+      const forehead = point(10), mouth = point(13), chin = point(152);
+      const faceWidth = Math.max(70, Math.hypot(rightEye.x-leftEye.x, rightEye.y-leftEye.y) * 2.25);
+      const eyeSize = faceWidth * 0.19;
+
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      if (faceFilter === 'dog') {
+        // Soft floppy ears, plus a nose sticker anchored to the detected nose.
+        ctx.fillStyle = '#9b5b35';
+        for (const [eye, direction] of [[leftEye,-1],[rightEye,1]]) {
+          ctx.save(); ctx.translate(eye.x + direction*faceWidth*.43, eye.y-faceWidth*.22); ctx.rotate(direction*.35);
+          ctx.beginPath(); ctx.ellipse(0,0,faceWidth*.17,faceWidth*.29,0,0,Math.PI*2); ctx.fill(); ctx.restore();
+        }
+        ctx.font = `${faceWidth*.22}px sans-serif`; ctx.fillText('🐶', forehead.x, forehead.y-faceWidth*.43);
+        ctx.fillStyle = '#28202a'; ctx.beginPath(); ctx.ellipse(nose.x,nose.y,faceWidth*.075,faceWidth*.055,0,0,Math.PI*2); ctx.fill();
+        ctx.strokeStyle = '#28202a'; ctx.lineWidth = Math.max(2,faceWidth*.018); ctx.beginPath(); ctx.moveTo(nose.x,nose.y+faceWidth*.04); ctx.lineTo(nose.x,nose.y+faceWidth*.13); ctx.stroke();
+      } else if (faceFilter === 'alien') {
+        for (const eye of [leftEye,rightEye]) {
+          ctx.fillStyle = '#f4fff0'; ctx.beginPath(); ctx.ellipse(eye.x,eye.y,eyeSize*.8,eyeSize*1.25,0,0,Math.PI*2); ctx.fill();
+          ctx.fillStyle = '#72d6b2'; ctx.beginPath(); ctx.ellipse(eye.x,eye.y,eyeSize*.38,eyeSize*.72,0,0,Math.PI*2); ctx.fill();
+          ctx.fillStyle = '#172b31'; ctx.beginPath(); ctx.arc(eye.x,eye.y,eyeSize*.19,0,Math.PI*2); ctx.fill();
+        }
+        ctx.strokeStyle = '#72d6b2'; ctx.lineWidth = Math.max(3,faceWidth*.035); ctx.beginPath(); ctx.moveTo(forehead.x,forehead.y-faceWidth*.08); ctx.lineTo(forehead.x,forehead.y-faceWidth*.42); ctx.stroke();
+        ctx.fillStyle = '#72d6b2'; ctx.beginPath(); ctx.arc(forehead.x,forehead.y-faceWidth*.46,faceWidth*.08,0,Math.PI*2); ctx.fill();
+        ctx.font = `${faceWidth*.22}px sans-serif`; ctx.fillText('👽', forehead.x, forehead.y-faceWidth*.68);
+      } else if (faceFilter === 'frog') {
+        for (const eye of [leftEye,rightEye]) {
+          ctx.fillStyle = '#70d66b'; ctx.beginPath(); ctx.arc(eye.x,eye.y-faceWidth*.20,faceWidth*.18,0,Math.PI*2); ctx.fill();
+          ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(eye.x,eye.y-faceWidth*.20,faceWidth*.105,0,Math.PI*2); ctx.fill();
+          ctx.fillStyle = '#202a22'; ctx.beginPath(); ctx.arc(eye.x,eye.y-faceWidth*.20,faceWidth*.045,0,Math.PI*2); ctx.fill();
+        }
+        ctx.strokeStyle = '#287b38'; ctx.lineWidth = Math.max(3,faceWidth*.035); ctx.beginPath(); ctx.arc(mouth.x,mouth.y+faceWidth*.03,faceWidth*.18,.15,Math.PI-.15); ctx.stroke();
+        ctx.font = `${faceWidth*.18}px sans-serif`; ctx.fillText('🐸', forehead.x, forehead.y-faceWidth*.48);
+      } else if (faceFilter === 'silly') {
+        // A bold cartoon mouth sticker that follows the user's mouth.
+        ctx.fillStyle = '#42152b'; ctx.beginPath(); ctx.ellipse(mouth.x,mouth.y+faceWidth*.025,faceWidth*.25,faceWidth*.19,0,0,Math.PI*2); ctx.fill();
+        ctx.fillStyle = '#ff789b'; ctx.beginPath(); ctx.ellipse(mouth.x,mouth.y+faceWidth*.12,faceWidth*.16,faceWidth*.075,0,0,Math.PI*2); ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.fillRect(mouth.x-faceWidth*.13,mouth.y-faceWidth*.04,faceWidth*.26,faceWidth*.055);
+        ctx.font = `${faceWidth*.25}px sans-serif`; ctx.fillText('🤪', forehead.x, forehead.y-faceWidth*.42);
+      }
+      ctx.restore();
+    }
+
+    async function startVideoEffects(rawStream) {
+      cameraStream = rawStream;
+      sourceVideo = document.createElement('video');
+      sourceVideo.autoplay = true; sourceVideo.muted = true; sourceVideo.playsInline = true;
+      sourceVideo.srcObject = rawStream;
+      await sourceVideo.play();
+
+      outputCanvas = document.createElement('canvas');
+      outputCanvas.width = 640; outputCanvas.height = 480;
+      outputContext = outputCanvas.getContext('2d');
+      const videoOutput = outputCanvas.captureStream(24);
+      rawStream.getAudioTracks().forEach(track => videoOutput.addTrack(track));
+      localStream = videoOutput;
+
+      try {
+        if (window.FaceMesh) {
+          faceMesh = new FaceMesh({locateFile: file => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`});
+          faceMesh.setOptions({maxNumFaces:1, refineLandmarks:true, minDetectionConfidence:.5, minTrackingConfidence:.5});
+          faceMesh.onResults(results => { faceLandmarks = results.multiFaceLandmarks?.[0] || null; });
+        } else {
+          announce('Video is ready. Face filter tracking could not load, but camera controls still work.');
+        }
+      } catch (error) {
+        faceMesh = null;
+        announce('Video is ready. Face filter tracking could not load, but camera controls still work.');
+      }
+
+      const drawFrame = async timestamp => {
+        if (!inCall || !outputContext || !outputCanvas) return;
+        const ctx = outputContext, w = outputCanvas.width, h = outputCanvas.height;
+        if (cameraOn && sourceVideo.readyState >= 2) {
+          ctx.drawImage(sourceVideo,0,0,w,h);
+          if (faceMesh && timestamp-lastFaceCheck > 110 && !faceMeshBusy) {
+            lastFaceCheck = timestamp; faceMeshBusy = true;
+            try { await faceMesh.send({image:sourceVideo}); } catch (_) {}
+            faceMeshBusy = false;
+          }
+          drawTrackedFilter(ctx,faceLandmarks,w,h);
+        } else {
+          ctx.fillStyle = '#24243b'; ctx.fillRect(0,0,w,h);
+          ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.font = 'bold 25px system-ui'; ctx.fillText('Camera is off',w/2,h/2);
+        }
+        renderFrameId = requestAnimationFrame(drawFrame);
+      };
+      inCall = true;
+      renderFrameId = requestAnimationFrame(drawFrame);
+    }
+
+    function stopVideoEffects() {
+      if (renderFrameId) cancelAnimationFrame(renderFrameId);
+      renderFrameId = null;
+      if (cameraStream) cameraStream.getTracks().forEach(track => track.stop());
+      if (localStream) localStream.getTracks().forEach(track => track.stop());
+      cameraStream = null; localStream = null; sourceVideo = null;
+      outputCanvas = null; outputContext = null; faceLandmarks = null;
+      if (faceMesh) { try { faceMesh.close(); } catch (_) {} }
+      faceMesh = null; faceMeshBusy = false;
+      cameraOn = true;
+      const cameraButton = $('camera-button');
+      if (cameraButton) { cameraButton.textContent = 'Turn camera off'; cameraButton.classList.remove('on'); cameraButton.setAttribute('aria-pressed','false'); }
+      const filterSelect = $('face-filter');
+      if (filterSelect) filterSelect.value = 'none';
+      faceFilter = 'none';
     }
 
     function addVideoTile(id, name, stream, isLocal = false) {
@@ -467,8 +603,9 @@
       }
       button.disabled = true;
       try {
-        localStream = await navigator.mediaDevices.getUserMedia({audio:true, video:true});
-        inCall = true;
+        const rawStream = await navigator.mediaDevices.getUserMedia({audio:true, video:true});
+        cameraOn = true;
+        await startVideoEffects(rawStream);
         $('call-panel').hidden = false;
         addVideoTile(peer.id, nickname, localStream, true);
         for (const id of participants.keys()) callPeer(id);
@@ -477,6 +614,8 @@
         announce('You joined the video call.');
         button.disabled = false;
       } catch (error) {
+        stopVideoEffects();
+        inCall = false;
         announce(error?.name === 'NotAllowedError'
           ? 'Camera or microphone permission was denied. Allow access in your browser settings to join.'
           : 'Could not start your camera and microphone. Check that they are available and try again.');
@@ -486,8 +625,7 @@
 
     function endCall() {
       for (const id of [...mediaCalls.keys()]) closeMediaCall(id);
-      if (localStream) localStream.getTracks().forEach(track => track.stop());
-      localStream = null;
+      stopVideoEffects();
       inCall = false;
       $('video-grid').innerHTML = '';
       $('call-panel').hidden = true;
@@ -567,6 +705,22 @@
 
     $('call-button').addEventListener('click', event => startCall(event.currentTarget));
     $('end-button').addEventListener('click', endCall);
+
+    $('camera-button').addEventListener('click', event => {
+      if (!cameraStream) { announce('Join the video call before changing your camera.'); return; }
+      cameraOn = !cameraOn;
+      cameraStream.getVideoTracks().forEach(track => track.enabled = cameraOn);
+      event.currentTarget.textContent = cameraOn ? 'Turn camera off' : 'Turn camera on';
+      event.currentTarget.classList.toggle('on', !cameraOn);
+      event.currentTarget.setAttribute('aria-pressed', String(!cameraOn));
+      announce(cameraOn ? 'Your camera is on.' : 'Your camera is off. Other people see a camera-off screen.');
+    });
+
+    $('face-filter').addEventListener('change', event => {
+      faceFilter = event.currentTarget.value;
+      const labels = {none:'No face filter selected.', dog:'Puppy face filter selected.', alien:'Alien eyes filter selected.', frog:'Frog face filter selected.', silly:'Big mouth filter selected.'};
+      announce(labels[faceFilter] || 'Face filter changed.');
+    });
 
     $('mute-button').addEventListener('click', event => {
       if (!localStream) {
